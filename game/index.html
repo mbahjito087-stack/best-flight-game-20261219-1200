@@ -1,0 +1,1202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dusk Courier: Volcano Isles</title>
+<style>
+  html,body{margin:0;padding:0;background:#160d26;height:100%;overflow:hidden;font-family:"Segoe UI",system-ui,-apple-system,sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(120% 120% at 50% 20%,#2b1745 0%,#160d26 70%)}
+  canvas{display:block;box-shadow:0 18px 70px rgba(0,0,0,.65);border-radius:6px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* =====================================================================
+   DUSK COURIER: VOLCANO ISLES
+   An original arcade flight game. You fly the last mail plane of the
+   Ember Isles at sunset: thread the golden courier rings over volcanic
+   islands, drop the parcel over Lantern Town, then land on the strip
+   before the light — and your fuel — runs out.
+   Canvas 2D with a hand-rolled 3D projection: heightfield terrain mesh,
+   projected rings/runway/town, chase camera, lit instrument HUD.
+   No libraries, no network, no assets: everything is drawn in code.
+   ===================================================================== */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+function fitCanvas(){
+  if (new URLSearchParams(location.search).get('shot')){
+    cv.style.width = W + 'px'; cv.style.height = H + 'px'; return;
+  }
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = (W * s) + 'px'; cv.style.height = (H * s) + 'px';
+}
+addEventListener('resize', fitCanvas); fitCanvas();
+
+/* ---------- deterministic random (seeded, for stable screenshots) ---------- */
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+let seed = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+function rnd(){ seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; }
+function rr(a, b){ return a + rnd() * (b - a); }
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+function angDiff(a, b){ let d = a - b; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; }
+
+/* ---------- the Ember Isles: a heightfield of volcanic islands ---------- */
+// x = east, z = south, y = up (metres). Heading 0 faces north (-z).
+const ISLANDS = [
+  { x: -150,  z: -1500, r: 1250, peak: 285, name: 'Mount Ember' },   // home volcano
+  { x: -2100, z: -2600, r: 1000, peak: 240, name: 'Sister Peak' },
+  { x: 2300,  z: -3100, r: 1100, peak: 265, name: 'Widow Peak' },
+  { x: -600,  z: -4300, r: 900,  peak: 195, name: 'Turtle Isle' },
+  { x: 1500,  z: -5200, r: 900,  peak: 160, name: 'Gull Rock' },
+  { x: -2600, z: -800,  r: 800,  peak: 130, name: 'West Cay' },
+  { x: 2700,  z: -700,  r: 850,  peak: 145, name: 'East Cay' },
+  { x: 300,   z: 1500,  r: 1100, peak: 120, name: 'South Shoal' },
+];
+// Runway + Lantern Town sit on a flattened shelf on Mount Ember's south shore.
+const RUNWAY = { x: 0, z: 260, len: 620, wid: 46, hdg: 0 };        // strip runs north-south
+const TOWN = { x: 330, z: 120 };
+const LIGHTHOUSE = { x: -520, z: 330 };
+
+function rawHeight(x, z){
+  let h = -26; // sea floor
+  for (const isle of ISLANDS){
+    const dx = x - isle.x, dz = z - isle.z;
+    const d2 = (dx * dx + dz * dz) / (isle.r * isle.r);
+    if (d2 > 4) continue;
+    // cone with a crater dip near the summit and ridged flanks
+    let cone = isle.peak * Math.exp(-d2 * 2.6);
+    const ang = Math.atan2(dz, dx);
+    cone *= 1 + 0.16 * Math.sin(ang * 7 + isle.x * 0.01) * Math.exp(-d2 * 1.4);
+    cone -= isle.peak * 0.22 * Math.exp(-d2 * 26); // crater bowl
+    if (cone > h) h = cone;
+  }
+  // rolling detail so slopes are not perfectly smooth
+  h += 7 * Math.sin(x * 0.004 + z * 0.0021) + 5 * Math.sin(z * 0.0057 - x * 0.0016);
+  // flatten the airfield shelf (runway, town, lighthouse point)
+  const shelf = Math.exp(-((x - 60) * (x - 60)) / (760 * 760) - ((z - 240) * (z - 240)) / (620 * 620));
+  h = lerp(h, 14, clamp(shelf * 1.25, 0, 1));
+  return h;
+}
+// height cache on a coarse grid keeps the mesh cheap
+const hCache = new Map();
+function groundH(x, z){
+  const gx = Math.round(x / 45), gz = Math.round(z / 45);
+  const key = gx * 100003 + gz;
+  let v = hCache.get(key);
+  if (v === undefined){ v = rawHeight(gx * 45, gz * 45); if (hCache.size > 60000) hCache.clear(); hCache.set(key, v); }
+  return v;
+}
+
+/* ---------- courier rings: the route north over the isles ---------- */
+const RINGS = [
+  { x: 0,     y: 175, z: -460,  r: 44 },
+  { x: -420,  y: 210, z: -1250, r: 42 },
+  { x: -1150, y: 260, z: -2050, r: 44 },
+  { x: -350,  y: 300, z: -2950, r: 44 },
+  { x: 850,   y: 280, z: -3550, r: 44 },
+  { x: 1500,  y: 230, z: -4500, r: 46 },
+  { x: 650,   y: 200, z: -5100, r: 46 },
+];
+
+/* ---------- townsfolk geometry: houses, palms, boats (seeded) ---------- */
+const HOUSES = [];
+for (let i = 0; i < 46; i++){
+  const a = rnd() * Math.PI * 2, d = 30 + rnd() * 300;
+  const hx = TOWN.x + Math.cos(a) * d, hz = TOWN.z + Math.sin(a) * d * 0.72;
+  if (Math.abs(hx - RUNWAY.x) < 90) continue;
+  HOUSES.push({ x: hx, z: hz, w: rr(13, 22), d: rr(11, 18), h: rr(9, 19), rot: rr(-0.4, 0.4), warm: rnd() });
+}
+const PALMS = [];
+for (let i = 0; i < 130; i++){
+  const isle = ISLANDS[Math.floor(rnd() * ISLANDS.length)];
+  const a = rnd() * Math.PI * 2, d = isle.r * rr(0.42, 0.78);
+  const px = isle.x + Math.cos(a) * d, pz = isle.z + Math.sin(a) * d;
+  const ph = groundH(px, pz);
+  if (ph > 2 && ph < 60) PALMS.push({ x: px, z: pz, h: ph, s: rr(0.8, 1.5), lean: rr(-0.22, 0.22) });
+}
+const BOATS = [];
+for (let i = 0; i < 9; i++) BOATS.push({ x: rr(-3200, 3200), z: rr(-5600, 900), hdg: rr(0, 6.28), sp: rr(2, 6), hue: rnd() });
+const CLOUDS = [];
+for (let i = 0; i < 42; i++) CLOUDS.push({ x: rr(-5200, 5200), y: rr(330, 620), z: rr(-6800, 1600), s: rr(90, 260), puffs: 4 + Math.floor(rnd() * 4), drift: rr(1.5, 4) });
+const STARS = [];
+for (let i = 0; i < 170; i++) STARS.push({ x: rnd() * W, y: rnd() * H * 0.42, r: rr(0.6, 1.9), tw: rnd() * 6.28 });
+
+/* ---------- plane + game state ---------- */
+const plane = { x: 0, y: 120, z: 780, hdg: 0, pitch: 0, roll: 0, speed: 62, throttle: 0.62, fuel: 100, vy: 0 };
+const game = {
+  mode: 'menu',          // menu | fly | pause | win | crash
+  ring: 0, score: 0, combo: 1, comboT: 0, time: 0, parcels: 0,
+  dropped: false, msg: '', msgT: 0, shake: 0, flash: 0, best: 0,
+  landQuality: '', finalScore: 0,
+};
+try { game.best = parseInt(localStorage.getItem('duskCourierBest') || '0', 10) || 0; } catch (e) { /* offline file */ }
+function resetFlight(){
+  plane.x = 0; plane.y = 120; plane.z = 780; plane.hdg = 0; plane.pitch = 0; plane.roll = 0;
+  plane.speed = 62; plane.throttle = 0.62; plane.fuel = 100; plane.vy = 0;
+  game.ring = 0; game.score = 0; game.combo = 1; game.comboT = 0; game.time = 0;
+  game.parcels = 0; game.dropped = false; game.msg = ''; game.msgT = 0; game.shake = 0;
+  parcel.active = false; particles.length = 0; birds.length = 0;
+}
+const parcel = { active: false, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, chute: 0 };
+const particles = [];
+const birds = [];
+let simT = 0;
+
+/* ---------- camera + projection ---------- */
+const cam = { x: 0, y: 140, z: 830, hdg: 0, pitch: 0.06 };
+const FOCAL = 880;
+function project(x, y, z){
+  const dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+  const sh = Math.sin(cam.hdg), ch = Math.cos(cam.hdg);
+  const fwd = dx * sh - dz * ch;              // along view (north = -z at hdg 0)
+  const right = dx * ch + dz * sh;
+  const sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
+  const up = dy * cp - fwd * sp;
+  const f2 = fwd * cp + dy * sp;
+  if (f2 < 4) return null;
+  return { x: W / 2 + (right / f2) * FOCAL, y: H / 2 - (up / f2) * FOCAL, f: f2, s: FOCAL / f2 };
+}
+function updateCamera(dt){
+  const back = 46, up = 15;
+  const tx = plane.x - Math.sin(plane.hdg) * back;
+  const tz = plane.z + Math.cos(plane.hdg) * back;
+  const ty = plane.y + up - plane.pitch * 26;
+  const k = SHOT ? 1 : 1 - Math.exp(-dt * 4.2);
+  cam.x = lerp(cam.x, tx, k); cam.y = lerp(cam.y, ty, k); cam.z = lerp(cam.z, tz, k);
+  cam.hdg += angDiff(plane.hdg, cam.hdg) * (SHOT ? 1 : 1 - Math.exp(-dt * 5));
+  cam.pitch = lerp(cam.pitch, 0.055 + plane.pitch * 0.35, SHOT ? 1 : 1 - Math.exp(-dt * 4));
+  if (game.shake > 0){ cam.x += rr(-1, 1) * game.shake; cam.y += rr(-1, 1) * game.shake; }
+}
+
+/* ---------- sky, sun, sea glitter ---------- */
+function drawSky(){
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#1b1040'); g.addColorStop(0.34, '#4b2064');
+  g.addColorStop(0.55, '#a83a63'); g.addColorStop(0.68, '#e86a4e');
+  g.addColorStop(0.78, '#ffb35c'); g.addColorStop(1, '#ffd98a');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // stars fading in up top
+  for (const s of STARS){
+    const a = clamp(1 - s.y / (H * 0.42), 0, 1) * (0.45 + 0.4 * Math.sin(simT * 2 + s.tw));
+    ctx.fillStyle = 'rgba(255,244,214,' + a.toFixed(3) + ')';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
+  }
+  // the sun: low in the west-northwest, so it sits in frame heading north
+  const sunDir = { x: -0.42, y: 0.16, z: -1 };
+  const sp = project(cam.x + sunDir.x * 9000, cam.y + sunDir.y * 9000, cam.z + sunDir.z * 9000);
+  if (sp){
+    const glow = ctx.createRadialGradient(sp.x, sp.y, 10, sp.x, sp.y, 430);
+    glow.addColorStop(0, 'rgba(255,214,140,0.95)'); glow.addColorStop(0.25, 'rgba(255,150,80,0.45)');
+    glow.addColorStop(1, 'rgba(255,120,70,0)');
+    ctx.fillStyle = glow; ctx.fillRect(sp.x - 430, sp.y - 430, 860, 860);
+    ctx.fillStyle = '#fff3c4'; ctx.beginPath(); ctx.arc(sp.x, sp.y, 54, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.arc(sp.x, sp.y, 47, 0, 6.29); ctx.fill();
+  }
+}
+
+/* ---------- terrain mesh ---------- */
+function terrainColor(h, slope, x, z){
+  // dusk palette by altitude; slope darkens, sun-facing warms
+  let r, g, b;
+  if (h < 1.5){ const t = clamp((h + 26) / 27.5, 0, 1); r = lerp(16, 38, t); g = lerp(34, 96, t); b = lerp(74, 116, t); }
+  else if (h < 7){ r = 232; g = 184; b = 122; }                    // sand
+  else if (h < 55){ const t = (h - 7) / 48; r = lerp(74, 52, t); g = lerp(140, 108, t); b = lerp(72, 62, t); } // jungle
+  else if (h < 130){ const t = (h - 55) / 75; r = lerp(112, 128, t); g = lerp(118, 98, t); b = lerp(74, 80, t); } // scrub/rock
+  else if (h < 215){ const t = (h - 130) / 85; r = lerp(136, 112, t); g = lerp(100, 82, t); b = lerp(88, 88, t); }  // volcanic rock
+  else { const t = clamp((h - 215) / 85, 0, 1); r = lerp(116, 86, t); g = lerp(88, 68, t); b = lerp(86, 82, t); } // ash summit
+  const shade = clamp(1.08 - slope * 0.5, 0.58, 1.22);
+  const warm = clamp(0.5 - (x - cam.x) / 9000, 0.42, 0.62);        // sunset wash from the west
+  r = clamp(r * shade * (0.82 + warm * 0.5), 0, 255);
+  g = clamp(g * shade * (0.8 + warm * 0.28), 0, 255);
+  b = clamp(b * shade * 0.98 + 14, 0, 255);
+  return 'rgb(' + (r | 0) + ',' + (g | 0) + ',' + (b | 0) + ')';
+}
+function drawTerrain(){
+  const CELL = 95, EXT = 3000;
+  const cx = Math.round(plane.x / CELL) * CELL, cz = Math.round(plane.z / CELL) * CELL;
+  const cells = [];
+  for (let gz = cz - EXT; gz < cz + EXT; gz += CELL){
+    for (let gx = cx - EXT; gx < cx + EXT; gx += CELL){
+      const mx = gx + CELL / 2, mz = gz + CELL / 2;
+      const dx = mx - cam.x, dz = mz - cam.z;
+      const dist2 = dx * dx + dz * dz;
+      if (dist2 > EXT * EXT) continue;
+      const fwd = dx * Math.sin(cam.hdg) - dz * Math.cos(cam.hdg);
+      if (fwd < -260) continue;
+      cells.push({ gx, gz, dist2 });
+    }
+  }
+  cells.sort((a, b) => b.dist2 - a.dist2);
+  for (const c of cells){
+    const x0 = c.gx, z0 = c.gz, x1 = x0 + CELL, z1 = z0 + CELL;
+    const h00 = groundH(x0, z0), h10 = groundH(x1, z0), h11 = groundH(x1, z1), h01 = groundH(x0, z1);
+    const y00 = Math.max(h00, 0), y10 = Math.max(h10, 0), y11 = Math.max(h11, 0), y01 = Math.max(h01, 0);
+    const p00 = project(x0, y00, z0), p10 = project(x1, y10, z0), p11 = project(x1, y11, z1), p01 = project(x0, y01, z1);
+    if (!p00 || !p10 || !p11 || !p01) continue;
+    if (p00.x < -240 && p10.x < -240 && p11.x < -240 && p01.x < -240) continue;
+    if (p00.x > W + 240 && p10.x > W + 240 && p11.x > W + 240 && p01.x > W + 240) continue;
+    const hAvg = (h00 + h10 + h11 + h01) / 4;
+    const slope = (Math.abs(h10 - h00) + Math.abs(h01 - h00)) / CELL;
+    ctx.fillStyle = terrainColor(hAvg, slope, x0, z0);
+    ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(p00.x, p00.y); ctx.lineTo(p10.x, p10.y); ctx.lineTo(p11.x, p11.y); ctx.lineTo(p01.x, p01.y);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    // lava seams glowing only inside the crater bowls
+    if (hAvg > 248 && ((c.gx * 7 + c.gz * 13) % 3 === 0)){
+      ctx.fillStyle = 'rgba(255,' + (110 + 50 * Math.sin(simT * 3 + c.gx)) + ',36,0.8)';
+      const mx = (p00.x + p11.x) / 2, my = (p00.y + p11.y) / 2;
+      ctx.beginPath(); ctx.ellipse(mx, my, Math.max(1.5, CELL * p00.s * 0.13), Math.max(0.8, CELL * p00.s * 0.05), 0.4, 0, 6.29); ctx.fill();
+    }
+    // patchwork fields on the flat shelf so the lowland is not one flat green
+    if (hAvg > 6 && hAvg < 26 && slope < 0.08){
+      const hash = Math.abs(Math.sin(c.gx * 12.9898 + c.gz * 78.233) * 43758.5453) % 1;
+      if (hash > 0.55){
+        ctx.fillStyle = hash > 0.82 ? 'rgba(214,164,84,0.20)' : hash > 0.66 ? 'rgba(46,104,58,0.20)' : 'rgba(122,160,74,0.17)';
+        ctx.beginPath();
+        ctx.moveTo(p00.x, p00.y); ctx.lineTo(p10.x, p10.y); ctx.lineTo(p11.x, p11.y); ctx.lineTo(p01.x, p01.y);
+        ctx.closePath(); ctx.fill();
+      }
+    }
+    // sun glitter path on the sea
+    if (hAvg < 0 && x0 < cam.x - 300 && ((c.gx + c.gz) % 380 === 0)){
+      ctx.fillStyle = 'rgba(255,190,110,' + (0.16 + 0.14 * Math.sin(simT * 4 + c.gx * 0.05)).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.moveTo(p00.x, p00.y); ctx.lineTo(p10.x, p10.y); ctx.lineTo(p11.x, p11.y); ctx.lineTo(p01.x, p01.y);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+}
+
+/* ---------- projected world objects ---------- */
+function poly3(pts, fill){
+  const ps = pts.map(p => project(p[0], p[1], p[2]));
+  if (ps.some(p => !p)) return null;
+  ctx.fillStyle = fill; ctx.beginPath();
+  ctx.moveTo(ps[0].x, ps[0].y);
+  for (let i = 1; i < ps.length; i++) ctx.lineTo(ps[i].x, ps[i].y);
+  ctx.closePath(); ctx.fill();
+  return ps;
+}
+function drawRunway(){
+  const { x, z, len, wid } = RUNWAY, y = 14.6, hw = wid / 2, hl = len / 2;
+  // apron + strip
+  poly3([[x - hw - 26, y - 0.3, z - hl - 30], [x + hw + 26, y - 0.3, z - hl - 30], [x + hw + 26, y - 0.3, z + hl + 30], [x - hw - 26, y - 0.3, z + hl + 30]], '#5d5a63');
+  poly3([[x - hw, y, z - hl], [x + hw, y, z - hl], [x + hw, y, z + hl], [x - hw, y, z + hl]], '#33313d');
+  // threshold bars + centreline dashes + edge lights
+  for (const end of [-1, 1]) for (let i = -2; i <= 2; i++){
+    const bx = x + i * 8.4, bz = z + end * (hl - 22);
+    poly3([[bx - 2.2, y + 0.2, bz - 13], [bx + 2.2, y + 0.2, bz - 13], [bx + 2.2, y + 0.2, bz + 13], [bx - 2.2, y + 0.2, bz + 13]], '#f4ead2');
+  }
+  for (let d = -hl + 60; d < hl - 40; d += 64)
+    poly3([[x - 1.4, y + 0.2, z + d], [x + 1.4, y + 0.2, z + d], [x + 1.4, y + 0.2, z + d + 30], [x - 1.4, y + 0.2, z + d + 30]], '#ffd98a');
+  for (let d = -hl; d <= hl; d += 52) for (const side of [-1, 1]){
+    const p = project(x + side * (hw + 7), y + 1.6, z + d);
+    if (!p) continue;
+    const pulse = 0.65 + 0.35 * Math.sin(simT * 5 - d * 0.05);
+    ctx.fillStyle = 'rgba(255,196,92,' + pulse.toFixed(3) + ')';
+    ctx.beginPath(); ctx.arc(p.x, p.y, clamp(2.6 * p.s, 1.2, 5), 0, 6.29); ctx.fill();
+  }
+  // windsock pole + hangar with a lit doorway
+  const hp = project(x - 95, y, z + 150);
+  if (hp && hp.f < 2600){
+    const s = hp.s;
+    ctx.fillStyle = '#7a4a52'; ctx.fillRect(hp.x - 34 * s, hp.y - 22 * s, 68 * s, 22 * s);
+    ctx.fillStyle = '#93455a'; ctx.beginPath();
+    ctx.moveTo(hp.x - 38 * s, hp.y - 22 * s); ctx.lineTo(hp.x, hp.y - 36 * s); ctx.lineTo(hp.x + 38 * s, hp.y - 22 * s); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#ffd98a'; ctx.fillRect(hp.x - 11 * s, hp.y - 17 * s, 22 * s, 17 * s);
+  }
+}
+function drawTownAndLighthouse(){
+  // houses: warm walls, terracotta roofs, lit windows — sorted far to near
+  const sorted = HOUSES.map(h => ({ h, d: (h.x - cam.x) ** 2 + (h.z - cam.z) ** 2 })).sort((a, b) => b.d - a.d);
+  for (const { h, d } of sorted){
+    if (d > 3400 * 3400) continue;
+    const gy = Math.max(groundH(h.x, h.z), 8);
+    const c = Math.cos(h.rot), s = Math.sin(h.rot);
+    const corner = (lx, ly, lz) => [h.x + lx * c - lz * s, gy + ly, h.z + lx * s + lz * c];
+    const hw = h.w / 2, hd = h.d / 2;
+    const wall = h.warm > 0.5 ? '#c98a63' : '#b5795e';
+    poly3([corner(-hw, 0, hd), corner(hw, 0, hd), corner(hw, h.h, hd), corner(-hw, h.h, hd)], wall);
+    poly3([corner(hw, 0, -hd), corner(hw, 0, hd), corner(hw, h.h, hd), corner(hw, h.h, -hd)], '#9c6650');
+    poly3([corner(-hw - 3, 0.4, -hd - 3), corner(hw + 9, 0.4, -hd - 3), corner(hw + 9, 0.4, hd + 7), corner(-hw - 3, 0.4, hd + 7)], 'rgba(30,20,40,0.35)');
+    poly3([corner(-hw - 2, h.h, hd + 2), corner(hw + 2, h.h, hd + 2), corner(hw + 2, h.h + h.h * 0.42, 0), corner(-hw - 2, h.h + h.h * 0.42, 0)], '#a84452');
+    poly3([corner(hw + 2, h.h, -hd - 2), corner(-hw - 2, h.h, -hd - 2), corner(-hw - 2, h.h + h.h * 0.42, 0), corner(hw + 2, h.h + h.h * 0.42, 0)], '#7e3345');
+    const wp = project(h.x, gy + h.h * 0.55, h.z + hd + 0.6);
+    if (wp && wp.f < 1700){
+      ctx.fillStyle = 'rgba(255,214,130,0.95)';
+      const ws = clamp(3.4 * wp.s, 1, 6);
+      ctx.fillRect(wp.x - ws * 1.8, wp.y - ws / 2, ws, ws);
+      ctx.fillRect(wp.x + ws * 0.8, wp.y - ws / 2, ws, ws);
+    }
+  }
+  // lighthouse: striped tower, rotating beam
+  const gy = Math.max(groundH(LIGHTHOUSE.x, LIGHTHOUSE.z), 6);
+  const base = project(LIGHTHOUSE.x, gy, LIGHTHOUSE.z);
+  if (base && base.f < 4200){
+    const s = base.s, th = 74 * s;
+    for (let i = 0; i < 5; i++){
+      ctx.fillStyle = i % 2 ? '#e8e0d0' : '#c23b4e';
+      const wBot = (13 - i * 1.1) * s, wTop = (13 - (i + 1) * 1.1) * s;
+      ctx.beginPath();
+      ctx.moveTo(base.x - wBot, base.y - th * i / 5); ctx.lineTo(base.x + wBot, base.y - th * i / 5);
+      ctx.lineTo(base.x + wTop, base.y - th * (i + 1) / 5); ctx.lineTo(base.x - wTop, base.y - th * (i + 1) / 5);
+      ctx.closePath(); ctx.fill();
+    }
+    const lampY = base.y - th - 5 * s;
+    ctx.fillStyle = '#2c2438'; ctx.fillRect(base.x - 8 * s, lampY - 4 * s, 16 * s, 10 * s);
+    const beamA = simT * 0.55;
+    const bx = base.x + Math.cos(beamA) * 330 * s, by = lampY + Math.sin(beamA) * 26 * s;
+    const bg = ctx.createLinearGradient(base.x, lampY, bx, by);
+    bg.addColorStop(0, 'rgba(255,230,160,0.5)'); bg.addColorStop(1, 'rgba(255,230,160,0)');
+    ctx.fillStyle = bg; ctx.beginPath();
+    ctx.moveTo(base.x, lampY); ctx.lineTo(bx, by - 20 * s); ctx.lineTo(bx, by + 20 * s); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#ffe9a8'; ctx.beginPath(); ctx.arc(base.x, lampY + 1 * s, Math.max(2, 4.4 * s), 0, 6.29); ctx.fill();
+  }
+}
+function drawPalmsBoats(){
+  for (const p of PALMS){
+    const dx = p.x - cam.x, dz = p.z - cam.z;
+    if (dx * dx + dz * dz > 2100 * 2100) continue;
+    const base = project(p.x, p.h, p.z), top = project(p.x + p.lean * 14, p.h + 17 * p.s, p.z);
+    if (!base || !top) continue;
+    ctx.strokeStyle = '#5d4630'; ctx.lineWidth = clamp(2.2 * base.s, 0.6, 4);
+    ctx.beginPath(); ctx.moveTo(base.x, base.y); ctx.quadraticCurveTo(base.x + p.lean * 30 * base.s, (base.y + top.y) / 2, top.x, top.y); ctx.stroke();
+    ctx.strokeStyle = '#2e6b46'; ctx.lineWidth = clamp(2.6 * base.s, 0.7, 4.5);
+    for (let i = 0; i < 6; i++){
+      const a = (i / 6) * Math.PI * 2 + p.x * 0.01;
+      const fr = 13 * p.s * base.s;
+      ctx.beginPath(); ctx.moveTo(top.x, top.y);
+      ctx.quadraticCurveTo(top.x + Math.cos(a) * fr, top.y - fr * 0.42, top.x + Math.cos(a) * fr * 1.25, top.y + fr * 0.3);
+      ctx.stroke();
+    }
+  }
+  for (const b of BOATS){
+    const p = project(b.x, 0, b.z);
+    if (!p || p.f > 3800) continue;
+    const s = p.s;
+    ctx.fillStyle = b.hue > 0.5 ? '#e8ddc8' : '#c65a4e';
+    ctx.beginPath();
+    ctx.moveTo(p.x - 15 * s, p.y); ctx.lineTo(p.x + 15 * s, p.y); ctx.lineTo(p.x + 9 * s, p.y + 5 * s); ctx.lineTo(p.x - 9 * s, p.y + 5 * s);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,240,210,0.92)';
+    ctx.beginPath(); ctx.moveTo(p.x, p.y - 2 * s); ctx.lineTo(p.x, p.y - 21 * s); ctx.lineTo(p.x + 12 * s, p.y - 2 * s); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,214,130,0.8)';
+    ctx.beginPath(); ctx.arc(p.x - 8 * s, p.y - 3 * s, Math.max(1, 1.8 * s), 0, 6.29); ctx.fill();
+  }
+}
+function drawClouds(){
+  const sorted = CLOUDS.map(c => ({ c, d: (c.x - cam.x) ** 2 + (c.z - cam.z) ** 2 })).sort((a, b) => b.d - a.d);
+  for (const { c } of sorted){
+    const p = project(c.x, c.y, c.z);
+    if (!p || p.f > 7500) continue;
+    const s = c.s * p.s;
+    if (s < 4) continue;
+    for (let i = 0; i < c.puffs; i++){
+      const ox = (i - c.puffs / 2) * s * 0.26, oy = Math.sin(i * 2.3 + c.x) * s * 0.07;
+      const rad = s * (0.42 - Math.abs(i - c.puffs / 2) * 0.045);
+      const g = ctx.createRadialGradient(p.x + ox, p.y + oy - rad * 0.35, rad * 0.1, p.x + ox, p.y + oy, rad);
+      g.addColorStop(0, 'rgba(255,214,178,0.5)');
+      g.addColorStop(0.55, 'rgba(232,140,146,0.34)');
+      g.addColorStop(1, 'rgba(150,90,140,0)');
+      ctx.fillStyle = g; ctx.beginPath();
+      ctx.ellipse(p.x + ox, p.y + oy, rad * 1.45, rad * 0.62, 0, 0, 6.29); ctx.fill();
+    }
+  }
+}
+function ringFacing(ring, prev){
+  // ring plane faces the previous waypoint, so the route reads naturally
+  const dx = ring.x - prev.x, dz = ring.z - prev.z;
+  const len = Math.hypot(dx, dz) || 1;
+  return { nx: dx / len, nz: dz / len };
+}
+function drawRings(){
+  for (let i = RINGS.length - 1; i >= 0; i--){
+    const ring = RINGS[i];
+    const prev = i === 0 ? { x: 0, z: 780 } : RINGS[i - 1];
+    const { nx, nz } = ringFacing(ring, prev);
+    const rx = nz, rz = -nx; // ring's horizontal axis
+    const done = i < game.ring, next = i === game.ring;
+    const pulse = next ? 1 + 0.05 * Math.sin(simT * 5) : 1;
+    const pts = [];
+    for (let k = 0; k <= 36; k++){
+      const a = (k / 36) * Math.PI * 2;
+      const px = ring.x + rx * Math.cos(a) * ring.r * pulse;
+      const pz = ring.z + rz * Math.cos(a) * ring.r * pulse;
+      const py = ring.y + Math.sin(a) * ring.r * pulse;
+      pts.push(project(px, py, pz));
+    }
+    if (pts.some(p => !p)) continue;
+    const centre = project(ring.x, ring.y, ring.z);
+    if (!centre) continue;
+    const width = clamp(3.2 * centre.s, 1.2, 15);
+    const trace = () => { ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k].x, pts[k].y); };
+    if (next){
+      ctx.strokeStyle = 'rgba(255,176,64,0.32)'; ctx.lineWidth = width * 3.4; trace(); ctx.stroke();
+      // guide beam of light through the ring
+      const beamTop = project(ring.x, ring.y + 260, ring.z), beamBot = project(ring.x, Math.max(groundH(ring.x, ring.z), 0), ring.z);
+      if (beamTop && beamBot){
+        const bg = ctx.createLinearGradient(0, beamTop.y, 0, beamBot.y);
+        bg.addColorStop(0, 'rgba(255,205,110,0)'); bg.addColorStop(0.5, 'rgba(255,205,110,0.11)'); bg.addColorStop(1, 'rgba(255,205,110,0)');
+        ctx.fillStyle = bg;
+        ctx.fillRect(centre.x - width * 0.8, beamTop.y, width * 1.6, beamBot.y - beamTop.y);
+      }
+    }
+    ctx.strokeStyle = done ? 'rgba(120,230,170,0.5)' : next ? '#ffc44d' : 'rgba(255,205,130,0.34)';
+    ctx.lineWidth = width; trace(); ctx.stroke();
+    if (next || done){
+      ctx.strokeStyle = done ? 'rgba(220,255,235,0.6)' : 'rgba(255,246,214,0.95)';
+      ctx.lineWidth = Math.max(1, width * 0.34); trace(); ctx.stroke();
+    }
+    // chevrons orbiting the active ring + its number
+    if (next && centre.f < 2600){
+      for (let k = 0; k < 4; k++){
+        const a = simT * 1.6 + k * Math.PI / 2;
+        const cp = project(ring.x + rx * Math.cos(a) * ring.r * 1.16, ring.y + Math.sin(a) * ring.r * 1.16, ring.z + rz * Math.cos(a) * ring.r * 1.16);
+        if (!cp) continue;
+        ctx.fillStyle = '#ffe9a8';
+        ctx.save(); ctx.translate(cp.x, cp.y); ctx.rotate(a + Math.PI / 2);
+        const cs = clamp(7 * centre.s, 3, 16);
+        ctx.beginPath(); ctx.moveTo(0, -cs); ctx.lineTo(cs * 0.7, cs * 0.6); ctx.lineTo(-cs * 0.7, cs * 0.6); ctx.closePath(); ctx.fill();
+        ctx.restore();
+      }
+      ctx.font = '700 ' + clamp(30 * centre.s, 13, 40) + 'px "Segoe UI",sans-serif';
+      ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(255,233,168,0.95)';
+      ctx.fillText(String(i + 1), centre.x, centre.y + clamp(11 * centre.s, 5, 15));
+    }
+  }
+  // parcel drop marker over Lantern Town once the rings are done
+  if (game.ring >= RINGS.length && !game.dropped){
+    const p = project(TOWN.x, 26, TOWN.z);
+    if (p){
+      const rad = clamp(120 * p.s, 16, 190);
+      ctx.strokeStyle = 'rgba(140,240,200,' + (0.6 + 0.35 * Math.sin(simT * 6)).toFixed(3) + ')';
+      ctx.lineWidth = 4; ctx.beginPath(); ctx.ellipse(p.x, p.y, rad, rad * 0.34, 0, 0, 6.29); ctx.stroke();
+      ctx.font = '700 17px "Segoe UI",sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#b8ffd9';
+      ctx.fillText('DROP ZONE — press F', p.x, p.y - rad * 0.34 - 12);
+    }
+  }
+}
+function drawParcelBirdsParticles(){
+  if (parcel.active){
+    const p = project(parcel.x, parcel.y, parcel.z);
+    if (p){
+      const s = clamp(p.s, 0.1, 2.4);
+      if (parcel.chute > 0){
+        ctx.fillStyle = '#e86a4e';
+        ctx.beginPath(); ctx.arc(p.x, p.y - 16 * s, 15 * s, Math.PI, 0); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = 'rgba(255,240,210,0.85)'; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(p.x - 15 * s, p.y - 16 * s); ctx.lineTo(p.x, p.y);
+        ctx.moveTo(p.x + 15 * s, p.y - 16 * s); ctx.lineTo(p.x, p.y); ctx.stroke();
+      }
+      ctx.fillStyle = '#b5793e'; ctx.fillRect(p.x - 7 * s, p.y - 6 * s, 14 * s, 12 * s);
+      ctx.strokeStyle = '#7a4a22'; ctx.lineWidth = 1.6; ctx.strokeRect(p.x - 7 * s, p.y - 6 * s, 14 * s, 12 * s);
+      ctx.beginPath(); ctx.moveTo(p.x, p.y - 6 * s); ctx.lineTo(p.x, p.y + 6 * s); ctx.stroke();
+    }
+  }
+  ctx.strokeStyle = 'rgba(40,26,54,0.9)'; ctx.lineWidth = 2.4; ctx.lineCap = 'round';
+  for (const b of birds){
+    const p = project(b.x, b.y, b.z);
+    if (!p) continue;
+    const s = clamp(6 * p.s, 2, 17), flap = Math.sin(simT * 9 + b.ph) * s * 0.55;
+    ctx.beginPath();
+    ctx.moveTo(p.x - s, p.y - flap); ctx.quadraticCurveTo(p.x - s * 0.4, p.y + s * 0.25, p.x, p.y);
+    ctx.quadraticCurveTo(p.x + s * 0.4, p.y + s * 0.25, p.x + s, p.y - flap);
+    ctx.stroke();
+  }
+  for (const pt of particles){
+    const p = project(pt.x, pt.y, pt.z);
+    if (!p) continue;
+    const a = clamp(pt.life / pt.max, 0, 1);
+    ctx.fillStyle = pt.col.replace('A', (a * 0.55).toFixed(3));
+    ctx.beginPath(); ctx.arc(p.x, p.y, clamp(pt.r * p.s, 0.7, 11), 0, 6.29); ctx.fill();
+  }
+}
+
+/* ---------- the mail plane, drawn in chase view ---------- */
+function drawPlane(){
+  const cx = W / 2, cy = H * (game.mode === 'menu' ? 0.74 : (game.mode === 'win' || game.mode === 'crash') ? 0.70 : 0.60) - plane.pitch * 90;
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(plane.roll * 0.92);
+  const bob = Math.sin(simT * 7) * 1.6;
+  ctx.translate(0, bob);
+  // soft shadow-glow under the fuselage
+  ctx.fillStyle = 'rgba(20,10,40,0.28)';
+  ctx.beginPath(); ctx.ellipse(0, 46, 120, 17, 0, 0, 6.29); ctx.fill();
+  // tailplane + fin
+  ctx.fillStyle = '#c23b4e';
+  ctx.beginPath(); ctx.moveTo(-58, 26); ctx.lineTo(58, 26); ctx.lineTo(44, 40); ctx.lineTo(-44, 40); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-7, 30); ctx.lineTo(0, -26); ctx.lineTo(10, 30); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.arc(1, 2, 5.5, 0, 6.29); ctx.fill();
+  // main wings with sunset-lit leading edges and roundels
+  const wing = (side) => {
+    const g = ctx.createLinearGradient(0, -8, side * 215, 34);
+    g.addColorStop(0, '#e85d4e'); g.addColorStop(0.6, '#d64550'); g.addColorStop(1, '#a8324c');
+    ctx.fillStyle = g; ctx.beginPath();
+    ctx.moveTo(side * 16, -4); ctx.lineTo(side * 218, 16); ctx.lineTo(side * 226, 30);
+    ctx.lineTo(side * 120, 36); ctx.lineTo(side * 22, 30); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,205,130,0.85)'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(side * 16, -4); ctx.lineTo(side * 218, 16); ctx.stroke();
+    ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.ellipse(side * 168, 24, 17, 6.5, side * 0.09, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#7a2a4e'; ctx.beginPath(); ctx.ellipse(side * 168, 24, 9, 3.6, side * 0.09, 0, 6.29); ctx.fill();
+    // wingtip navigation light
+    ctx.fillStyle = side < 0 ? '#ff5a5a' : '#5aff8a';
+    ctx.beginPath(); ctx.arc(side * 224, 27, 4.4, 0, 6.29); ctx.fill();
+    ctx.fillStyle = side < 0 ? 'rgba(255,90,90,0.35)' : 'rgba(90,255,138,0.35)';
+    ctx.beginPath(); ctx.arc(side * 224, 27, 10, 0, 6.29); ctx.fill();
+  };
+  wing(-1); wing(1);
+  // fuselage: cream body, teal cheatline, riveted panels
+  const fg = ctx.createLinearGradient(-34, 0, 34, 0);
+  fg.addColorStop(0, '#f7e3bc'); fg.addColorStop(0.5, '#fff6dd'); fg.addColorStop(1, '#e8c898');
+  ctx.fillStyle = fg; ctx.beginPath();
+  ctx.moveTo(0, -58);
+  ctx.bezierCurveTo(30, -50, 36, -12, 30, 26);
+  ctx.bezierCurveTo(26, 48, 13, 58, 0, 58);
+  ctx.bezierCurveTo(-13, 58, -26, 48, -30, 26);
+  ctx.bezierCurveTo(-36, -12, -30, -50, 0, -58);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#1f7a7d';
+  ctx.beginPath(); ctx.moveTo(-31, 8); ctx.quadraticCurveTo(0, 20, 31, 8); ctx.lineTo(29, 24); ctx.quadraticCurveTo(0, 36, -29, 24); ctx.closePath(); ctx.fill();
+  // canopy glass with the pilot's silhouette + scarf
+  const cg = ctx.createLinearGradient(-18, -46, 18, -6);
+  cg.addColorStop(0, '#bfe8ff'); cg.addColorStop(0.45, '#4a7ab8'); cg.addColorStop(1, '#233a6b');
+  ctx.fillStyle = cg; ctx.beginPath(); ctx.ellipse(0, -24, 19, 27, 0, 0, 6.29); ctx.fill();
+  ctx.fillStyle = 'rgba(28,20,44,0.9)';
+  ctx.beginPath(); ctx.arc(0, -30, 8.5, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(0, -13, 11, 8, 0, 0, 6.29); ctx.fill();
+  ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(6, -20);
+  ctx.quadraticCurveTo(26 + Math.sin(simT * 11) * 5, -12, 40 + Math.sin(simT * 9 + 1) * 7, -2 + Math.sin(simT * 13) * 4);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.ellipse(-6, -34, 7, 14, 0.5, Math.PI * 0.9, Math.PI * 1.55); ctx.stroke();
+  // engine cowling + spinning prop disc ahead of the nose
+  ctx.fillStyle = '#8e3b4a'; ctx.beginPath(); ctx.ellipse(0, -54, 17, 11, 0, 0, 6.29); ctx.fill();
+  const propA = simT * 46;
+  ctx.save(); ctx.translate(0, -60); ctx.scale(1, 0.30);
+  ctx.fillStyle = 'rgba(240,230,210,0.16)'; ctx.beginPath(); ctx.arc(0, 0, 62, 0, 6.29); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,246,220,0.5)'; ctx.lineWidth = 5;
+  for (let i = 0; i < 3; i++){
+    const a = propA + i * Math.PI * 2 / 3;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * 60, Math.sin(a) * 60); ctx.stroke();
+  }
+  ctx.restore();
+  ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.arc(0, -60, 6, 0, 6.29); ctx.fill();
+  // mail sacks strapped behind the canopy
+  ctx.fillStyle = '#b5793e'; ctx.beginPath(); ctx.ellipse(-13, 40, 12, 9, 0.3, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#c98a4a'; ctx.beginPath(); ctx.ellipse(13, 42, 12, 9, -0.3, 0, 6.29); ctx.fill();
+  ctx.strokeStyle = 'rgba(90,54,26,0.8)'; ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.moveTo(-24, 34); ctx.lineTo(-3, 47); ctx.moveTo(24, 36); ctx.lineTo(3, 49); ctx.stroke();
+  ctx.restore();
+}
+
+/* ---------- HUD: lit instruments ---------- */
+function panel(x, y, w, h, r){
+  ctx.fillStyle = 'rgba(24,14,44,0.62)';
+  ctx.strokeStyle = 'rgba(255,205,130,0.45)'; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r || 12); ctx.fill(); ctx.stroke();
+}
+function objectiveText(){
+  if (game.ring < RINGS.length) return 'Thread ring ' + (game.ring + 1) + ' of ' + RINGS.length;
+  if (!game.dropped) return 'Drop the parcel over Lantern Town — F';
+  return 'Land on the home strip, gently';
+}
+function targetPoint(){
+  if (game.ring < RINGS.length){ const r = RINGS[game.ring]; return { x: r.x, y: r.y, z: r.z }; }
+  if (!game.dropped) return { x: TOWN.x, y: 40, z: TOWN.z };
+  return { x: RUNWAY.x, y: 20, z: RUNWAY.z };
+}
+function drawHUD(){
+  ctx.textAlign = 'left';
+  // mission card, top-left
+  panel(18, 16, 330, 92);
+  ctx.fillStyle = '#ffd98a'; ctx.font = '800 15px "Segoe UI",sans-serif';
+  ctx.fillText('✉  DUSK COURIER', 36, 42);
+  ctx.fillStyle = '#fff6dd'; ctx.font = '600 17px "Segoe UI",sans-serif';
+  ctx.fillText(objectiveText(), 36, 68);
+  const tp = targetPoint();
+  const dist = Math.hypot(tp.x - plane.x, tp.y - plane.y, tp.z - plane.z);
+  ctx.fillStyle = '#cdbcf0'; ctx.font = '600 14px "Segoe UI",sans-serif';
+  ctx.fillText('Target ' + Math.round(dist) + ' m   ·   Rings ' + game.ring + '/' + RINGS.length + (game.dropped ? '   ·   Parcel ✓' : ''), 36, 91);
+  // score card, top-right
+  panel(W - 252, 16, 234, 92);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ffd98a'; ctx.font = '800 13px "Segoe UI",sans-serif';
+  ctx.fillText('SCORE', W - 36, 40);
+  ctx.fillStyle = '#fff6dd'; ctx.font = '800 30px "Segoe UI",sans-serif';
+  ctx.fillText(game.score.toLocaleString('en-US'), W - 36, 72);
+  ctx.fillStyle = game.combo > 1 ? '#8ff0b8' : '#cdbcf0'; ctx.font = '700 15px "Segoe UI",sans-serif';
+  const mm = Math.floor(game.time / 60), ss = Math.floor(game.time % 60);
+  ctx.fillText('Combo ×' + game.combo + '   ·   ' + mm + ':' + String(ss).padStart(2, '0'), W - 36, 95);
+  // compass strip, top-centre
+  const cw = 430, cx0 = W / 2 - cw / 2;
+  panel(cx0, 16, cw, 46);
+  const hdgDeg = ((plane.hdg * 180 / Math.PI) % 360 + 360) % 360;
+  ctx.save(); ctx.beginPath(); ctx.roundRect(cx0 + 4, 20, cw - 8, 38, 9); ctx.clip();
+  ctx.textAlign = 'center';
+  for (let d = -60; d <= 60; d += 5){
+    let deg = Math.round((hdgDeg + d) / 5) * 5;
+    const off = ((deg - hdgDeg + 540) % 360) - 180;
+    const x = W / 2 + off * 3.4;
+    deg = ((deg % 360) + 360) % 360;
+    const major = deg % 45 === 0;
+    ctx.strokeStyle = major ? '#ffd98a' : 'rgba(205,188,240,0.6)'; ctx.lineWidth = major ? 2.4 : 1.2;
+    ctx.beginPath(); ctx.moveTo(x, 52); ctx.lineTo(x, major ? 38 : 45); ctx.stroke();
+    if (major){
+      const label = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' }[deg];
+      ctx.fillStyle = deg === 0 ? '#ffb35c' : '#fff6dd'; ctx.font = '800 15px "Segoe UI",sans-serif';
+      ctx.fillText(label, x, 35);
+    }
+  }
+  // target bearing bug on the compass
+  const brg = Math.atan2(tp.x - plane.x, -(tp.z - plane.z));
+  const bOff = angDiff(brg, plane.hdg) * 180 / Math.PI;
+  if (Math.abs(bOff) < 62){
+    ctx.fillStyle = '#8ff0b8';
+    ctx.beginPath(); ctx.moveTo(W / 2 + bOff * 3.4, 58); ctx.lineTo(W / 2 + bOff * 3.4 - 6, 49); ctx.lineTo(W / 2 + bOff * 3.4 + 6, 49); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  ctx.fillStyle = '#ffb35c';
+  ctx.beginPath(); ctx.moveTo(W / 2, 66); ctx.lineTo(W / 2 - 7, 56); ctx.lineTo(W / 2 + 7, 56); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fff6dd'; ctx.font = '800 16px "Segoe UI",sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText(String(Math.round(hdgDeg)).padStart(3, '0') + '°', W / 2, 84);
+
+  /* bottom-left instrument cluster */
+  const altFt = Math.max(0, Math.round((plane.y - 14) * 3.28));
+  const spdKt = Math.round(plane.speed * 1.94);
+  panel(18, H - 168, 356, 150);
+  // attitude ball
+  const ax = 92, ay = H - 93, ar = 52;
+  ctx.save(); ctx.beginPath(); ctx.arc(ax, ay, ar, 0, 6.29); ctx.clip();
+  ctx.translate(ax, ay); ctx.rotate(-plane.roll);
+  const pitchPx = plane.pitch * 90;
+  ctx.fillStyle = '#3a6bb8'; ctx.fillRect(-ar - 8, -ar - 8 + pitchPx, ar * 2 + 16, ar + 8);
+  ctx.fillStyle = '#8a5a34'; ctx.fillRect(-ar - 8, pitchPx, ar * 2 + 16, ar + 8);
+  ctx.fillStyle = '#ffd98a'; ctx.fillRect(-ar - 8, pitchPx - 1.6, ar * 2 + 16, 3.2);
+  ctx.strokeStyle = 'rgba(255,246,221,0.8)'; ctx.lineWidth = 2;
+  for (const t of [-20, -10, 10, 20]){
+    const y = pitchPx - t * 1.7, wHalf = Math.abs(t) === 10 ? 20 : 13;
+    ctx.beginPath(); ctx.moveTo(-wHalf, y); ctx.lineTo(wHalf, y); ctx.stroke();
+  }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,205,130,0.7)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(ax, ay, ar, 0, 6.29); ctx.stroke();
+  ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(ax - 30, ay); ctx.lineTo(ax - 11, ay); ctx.lineTo(ax - 11, ay + 7);
+  ctx.moveTo(ax + 30, ay); ctx.lineTo(ax + 11, ay); ctx.lineTo(ax + 11, ay + 7); ctx.stroke();
+  ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.arc(ax, ay, 3.4, 0, 6.29); ctx.fill();
+  // altitude + speed readouts with tapes
+  const readout = (x, label, value, unit, frac, warn) => {
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#cdbcf0'; ctx.font = '800 12px "Segoe UI",sans-serif'; ctx.fillText(label, x, H - 140);
+    ctx.fillStyle = warn ? '#ff8a7a' : '#fff6dd'; ctx.font = '800 31px "Segoe UI",sans-serif';
+    ctx.fillText(value, x, H - 106);
+    const vw = ctx.measureText(value).width;
+    ctx.font = '700 14px "Segoe UI",sans-serif'; ctx.fillStyle = '#cdbcf0';
+    ctx.fillText(unit, x + vw + 8, H - 106);
+    ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.beginPath(); ctx.roundRect(x, H - 92, 96, 9, 4); ctx.fill();
+    ctx.fillStyle = warn ? '#ff8a7a' : '#ffb35c'; ctx.beginPath(); ctx.roundRect(x, H - 92, 96 * clamp(frac, 0, 1), 9, 4); ctx.fill();
+  };
+  const agl = plane.y - Math.max(groundH(plane.x, plane.z), 0);
+  readout(164, 'ALTITUDE', altFt.toLocaleString('en-US'), 'ft', plane.y / 460, agl < 34);
+  ctx.fillStyle = '#cdbcf0'; ctx.font = '800 12px "Segoe UI",sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('AIRSPEED', 164, H - 64);
+  ctx.fillStyle = plane.speed < 36 ? '#ff8a7a' : '#fff6dd'; ctx.font = '800 31px "Segoe UI",sans-serif';
+  ctx.fillText(String(spdKt), 164, H - 32);
+  const spdW = ctx.measureText(String(spdKt)).width;
+  ctx.font = '700 14px "Segoe UI",sans-serif'; ctx.fillStyle = '#cdbcf0';
+  ctx.fillText('kt' + (plane.speed < 36 && agl > 26 ? '  STALL' : ''), 164 + spdW + 8, H - 32);
+  ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.beginPath(); ctx.roundRect(164, H - 24, 96, 8, 4); ctx.fill();
+  ctx.fillStyle = '#8ff0b8'; ctx.beginPath(); ctx.roundRect(164, H - 24, 96 * clamp(plane.speed / 125, 0, 1), 8, 4); ctx.fill();
+  // vertical speed + wind note on the right of the cluster
+  ctx.textAlign = 'left'; ctx.fillStyle = '#cdbcf0'; ctx.font = '800 12px "Segoe UI",sans-serif';
+  ctx.fillText('CLIMB', 282, H - 140);
+  ctx.fillStyle = '#fff6dd'; ctx.font = '800 24px "Segoe UI",sans-serif';
+  const vs = Math.round(plane.vy * 197);
+  ctx.fillText((vs > 0 ? '+' : '') + vs, 282, H - 110);
+  ctx.font = '700 12px "Segoe UI",sans-serif'; ctx.fillStyle = '#cdbcf0'; ctx.fillText('ft/min', 282, H - 92);
+  ctx.font = '800 12px "Segoe UI",sans-serif'; ctx.fillText('WIND', 282, H - 64);
+  ctx.fillStyle = '#fff6dd'; ctx.font = '800 20px "Segoe UI",sans-serif'; ctx.fillText('W 8 kt', 282, H - 36);
+
+  /* bottom-right: throttle, fuel, minimap */
+  panel(W - 374, H - 168, 356, 150);
+  const bar = (x, y, w, label, frac, col, val) => {
+    ctx.textAlign = 'left'; ctx.fillStyle = '#cdbcf0'; ctx.font = '800 12px "Segoe UI",sans-serif';
+    ctx.fillText(label, x, y - 7);
+    ctx.textAlign = 'right'; ctx.fillStyle = '#fff6dd'; ctx.font = '800 14px "Segoe UI",sans-serif';
+    ctx.fillText(val, x + w, y - 7);
+    ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.beginPath(); ctx.roundRect(x, y, w, 13, 6); ctx.fill();
+    ctx.fillStyle = col; ctx.beginPath(); ctx.roundRect(x, y, w * clamp(frac, 0, 1), 13, 6); ctx.fill();
+  };
+  bar(W - 352, H - 128, 196, 'THROTTLE', plane.throttle, '#ffb35c', Math.round(plane.throttle * 100) + '%');
+  bar(W - 352, H - 82, 196, 'FUEL', plane.fuel / 100, plane.fuel < 22 ? '#ff8a7a' : '#8ff0b8', Math.round(plane.fuel) + '%');
+  ctx.textAlign = 'left'; ctx.fillStyle = '#cdbcf0'; ctx.font = '600 13px "Segoe UI",sans-serif';
+  ctx.fillText('Shift throttle · Space brake', W - 352, H - 40);
+  ctx.fillText('F drop parcel · P pause · M mute', W - 352, H - 20);
+  // minimap: isles, route, strip, plane
+  const mx = W - 132, my = H - 146, ms = 104;
+  ctx.save(); ctx.beginPath(); ctx.roundRect(mx, my, ms, ms, 10); ctx.clip();
+  ctx.fillStyle = '#1d2c5e'; ctx.fillRect(mx, my, ms, ms);
+  const toMap = (x, z) => [mx + ms / 2 + x * 0.0115, my + ms / 2 + (z + 2400) * 0.0115];
+  for (const isle of ISLANDS){
+    const [ix, iy] = toMap(isle.x, isle.z);
+    ctx.fillStyle = '#3f7a52'; ctx.beginPath(); ctx.arc(ix, iy, isle.r * 0.0115 * 0.72, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#6b4a52'; ctx.beginPath(); ctx.arc(ix, iy, isle.r * 0.0115 * 0.3, 0, 6.29); ctx.fill();
+  }
+  ctx.strokeStyle = 'rgba(255,196,77,0.75)'; ctx.lineWidth = 1.6; ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  let [sx, sy] = toMap(0, 780); ctx.moveTo(sx, sy);
+  for (const r of RINGS){ const [rx2, ry2] = toMap(r.x, r.z); ctx.lineTo(rx2, ry2); }
+  const [tx2, ty2] = toMap(TOWN.x, TOWN.z); ctx.lineTo(tx2, ty2);
+  const [lx2, ly2] = toMap(RUNWAY.x, RUNWAY.z); ctx.lineTo(lx2, ly2);
+  ctx.stroke(); ctx.setLineDash([]);
+  RINGS.forEach((r, i) => {
+    const [rx2, ry2] = toMap(r.x, r.z);
+    ctx.fillStyle = i < game.ring ? '#8ff0b8' : i === game.ring ? '#ffc44d' : 'rgba(255,233,168,0.65)';
+    ctx.beginPath(); ctx.arc(rx2, ry2, i === game.ring ? 4 : 2.8, 0, 6.29); ctx.fill();
+  });
+  ctx.fillStyle = '#fff6dd'; ctx.fillRect(lx2 - 1.6, ly2 - 6, 3.2, 12);
+  const [px2, py2] = toMap(plane.x, plane.z);
+  ctx.save(); ctx.translate(px2, py2); ctx.rotate(plane.hdg);
+  ctx.fillStyle = '#ffb35c'; ctx.beginPath(); ctx.moveTo(0, -7); ctx.lineTo(4.6, 5); ctx.lineTo(0, 2.4); ctx.lineTo(-4.6, 5); ctx.closePath(); ctx.fill();
+  ctx.restore(); ctx.restore();
+  ctx.strokeStyle = 'rgba(255,205,130,0.45)'; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.roundRect(mx, my, ms, ms, 10); ctx.stroke();
+  ctx.fillStyle = '#ffd98a'; ctx.font = '800 11px "Segoe UI",sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('EMBER ISLES', mx + ms / 2, my + ms + 16);
+
+  // off-centre target marker with distance
+  const tpProj = project(tp.x, tp.y, tp.z);
+  if (tpProj && game.mode === 'fly'){
+    const onScreen = tpProj.x > 70 && tpProj.x < W - 70 && tpProj.y > 110 && tpProj.y < H - 190;
+    const mxp = clamp(tpProj.x, 70, W - 70), myp = clamp(tpProj.y, 128, H - 205);
+    if (!onScreen){
+      ctx.save(); ctx.translate(mxp, myp); ctx.rotate(Math.PI / 4);
+      ctx.strokeStyle = '#ffc44d'; ctx.lineWidth = 3; ctx.strokeRect(-10, -10, 20, 20);
+      ctx.restore();
+      ctx.fillStyle = '#ffe9a8'; ctx.font = '800 15px "Segoe UI",sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(Math.round(dist) + ' m', mxp, myp + 34);
+    }
+  }
+  // centre message toast
+  if (game.msgT > 0){
+    ctx.globalAlpha = clamp(game.msgT, 0, 1);
+    ctx.font = '800 30px "Segoe UI",sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(24,14,44,0.55)';
+    const tw = ctx.measureText(game.msg).width;
+    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 24, 118, tw + 48, 50, 14); ctx.fill();
+    ctx.fillStyle = '#ffe9a8'; ctx.fillText(game.msg, W / 2, 153);
+    ctx.globalAlpha = 1;
+  }
+  if (game.flash > 0){ ctx.fillStyle = 'rgba(255,220,150,' + (game.flash * 0.35).toFixed(3) + ')'; ctx.fillRect(0, 0, W, H); }
+}
+
+/* ---------- menus & end screens ---------- */
+function bigPanel(w, h, dy){
+  const x = W / 2 - w / 2, y = H / 2 - h / 2 + (dy || 0);
+  ctx.fillStyle = 'rgba(22,12,42,0.78)';
+  ctx.strokeStyle = 'rgba(255,205,130,0.65)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 22); ctx.fill(); ctx.stroke();
+  return { x, y };
+}
+function drawMenu(){
+  const { y } = bigPanel(720, 430, -128);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffb35c'; ctx.font = '800 19px "Segoe UI",sans-serif';
+  ctx.fillText('✉  THE LAST MAIL RUN OF THE EMBER ISLES  ✉', W / 2, y + 56);
+  ctx.fillStyle = '#fff6dd'; ctx.font = '900 64px "Segoe UI",sans-serif';
+  ctx.fillText('DUSK COURIER', W / 2, y + 124);
+  ctx.fillStyle = '#ffd98a'; ctx.font = '800 27px "Segoe UI",sans-serif';
+  ctx.fillText('— Volcano Isles —', W / 2, y + 164);
+  ctx.fillStyle = '#e9defc'; ctx.font = '600 19px "Segoe UI",sans-serif';
+  ctx.fillText('Thread 7 golden rings over the volcanic isles, drop the parcel', W / 2, y + 212);
+  ctx.fillText('over Lantern Town, and land before dark. Watch your fuel!', W / 2, y + 240);
+  ctx.font = '600 17px "Segoe UI",sans-serif'; ctx.fillStyle = '#cdbcf0';
+  ctx.fillText('A / D or ← →  bank      W / S or ↑ ↓  climb · dive      Mouse steers too', W / 2, y + 288);
+  ctx.fillText('Shift  throttle      Space  brake      F  drop parcel      P  pause', W / 2, y + 316);
+  const pulse = 0.75 + 0.25 * Math.sin(simT * 4);
+  ctx.fillStyle = 'rgba(255,179,92,' + pulse.toFixed(3) + ')';
+  ctx.beginPath(); ctx.roundRect(W / 2 - 190, y + 344, 380, 56, 16); ctx.fill();
+  ctx.fillStyle = '#3a1c2e'; ctx.font = '900 25px "Segoe UI",sans-serif';
+  ctx.fillText('▶  TAKE OFF  (Enter)', W / 2, y + 381);
+  if (game.best > 0){
+    ctx.fillStyle = '#cdbcf0'; ctx.font = '700 16px "Segoe UI",sans-serif';
+    ctx.fillText('Best score: ' + game.best.toLocaleString('en-US'), W / 2, y + 436);
+  }
+}
+function drawEnd(win){
+  const { y } = bigPanel(680, 384, -118);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = win ? '#8ff0b8' : '#ff8a7a'; ctx.font = '900 52px "Segoe UI",sans-serif';
+  ctx.fillText(win ? 'DELIVERED! 🌅' : 'DOWN IN THE DUSK', W / 2, y + 82);
+  ctx.fillStyle = '#e9defc'; ctx.font = '600 20px "Segoe UI",sans-serif';
+  ctx.fillText(win ? game.landQuality : game.landQuality, W / 2, y + 126);
+  const mm = Math.floor(game.time / 60), ss = Math.floor(game.time % 60);
+  ctx.font = '600 19px "Segoe UI",sans-serif'; ctx.fillStyle = '#cdbcf0';
+  ctx.fillText('Rings ' + game.ring + '/' + RINGS.length + '   ·   Parcel ' + (game.dropped ? 'delivered ✓' : 'not delivered') + '   ·   Time ' + mm + ':' + String(ss).padStart(2, '0'), W / 2, y + 172);
+  ctx.fillStyle = '#ffd98a'; ctx.font = '800 17px "Segoe UI",sans-serif';
+  ctx.fillText('FINAL SCORE', W / 2, y + 222);
+  ctx.fillStyle = '#fff6dd'; ctx.font = '900 58px "Segoe UI",sans-serif';
+  ctx.fillText(game.finalScore.toLocaleString('en-US'), W / 2, y + 282);
+  if (game.best > 0){
+    ctx.fillStyle = '#cdbcf0'; ctx.font = '700 16px "Segoe UI",sans-serif';
+    ctx.fillText('Best: ' + game.best.toLocaleString('en-US'), W / 2, y + 318);
+  }
+  const pulse = 0.75 + 0.25 * Math.sin(simT * 4);
+  ctx.fillStyle = 'rgba(255,179,92,' + pulse.toFixed(3) + ')';
+  ctx.beginPath(); ctx.roundRect(W / 2 - 200, y + 334, 400, 50, 14); ctx.fill();
+  ctx.fillStyle = '#3a1c2e'; ctx.font = '900 23px "Segoe UI",sans-serif';
+  ctx.fillText('↻  FLY AGAIN  (Enter)', W / 2, y + 367);
+}
+function drawPause(){
+  ctx.fillStyle = 'rgba(16,8,32,0.45)'; ctx.fillRect(0, 0, W, H);
+  const { y } = bigPanel(460, 220);
+  ctx.textAlign = 'center'; ctx.fillStyle = '#fff6dd'; ctx.font = '900 44px "Segoe UI",sans-serif';
+  ctx.fillText('PAUSED', W / 2, y + 84);
+  ctx.fillStyle = '#cdbcf0'; ctx.font = '600 18px "Segoe UI",sans-serif';
+  ctx.fillText('P or Esc to resume · Enter to restart', W / 2, y + 132);
+  ctx.fillText('A/D bank · W/S climb/dive · Shift throttle', W / 2, y + 162);
+}
+
+/* ---------- sound: engine, wind, chimes (WebAudio, starts on input) ---------- */
+let AC = null, engineOsc = null, engineGain = null, windGain = null, muted = false;
+function initAudio(){
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    engineOsc = AC.createOscillator(); engineOsc.type = 'sawtooth'; engineOsc.frequency.value = 72;
+    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 420;
+    engineGain = AC.createGain(); engineGain.gain.value = 0;
+    engineOsc.connect(lp); lp.connect(engineGain); engineGain.connect(AC.destination);
+    engineOsc.start();
+    const len = AC.sampleRate * 2, buf = AC.createBuffer(1, len, AC.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const noise = AC.createBufferSource(); noise.buffer = buf; noise.loop = true;
+    const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 700; bp.Q.value = 0.6;
+    windGain = AC.createGain(); windGain.gain.value = 0;
+    noise.connect(bp); bp.connect(windGain); windGain.connect(AC.destination);
+    noise.start();
+  } catch (e) { AC = null; }
+}
+function chime(notes, dur){
+  if (!AC || muted) return;
+  notes.forEach((f, i) => {
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    const t = AC.currentTime + i * 0.09;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.22, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + (dur || 0.5));
+    o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t + (dur || 0.5) + 0.05);
+  });
+}
+function updateAudio(){
+  if (!AC) return;
+  const on = !muted && (game.mode === 'fly' || game.mode === 'menu');
+  engineOsc.frequency.value = 58 + plane.throttle * 74 + plane.speed * 0.12;
+  engineGain.gain.value = on ? 0.028 + plane.throttle * 0.05 : 0;
+  windGain.gain.value = on ? clamp((plane.speed - 30) / 900, 0, 0.11) : 0;
+}
+
+/* ---------- input ---------- */
+const keys = {};
+let mouseX = 0, mouseY = 0, mouseActive = false;
+addEventListener('keydown', (e) => {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  keys[e.code] = true; initAudio();
+  if (e.code === 'Enter'){
+    if (game.mode === 'menu' || game.mode === 'win' || game.mode === 'crash'){ resetFlight(); game.mode = 'fly'; say('Thread ring 1 — good luck, courier!'); }
+    else if (game.mode === 'pause'){ resetFlight(); game.mode = 'fly'; }
+  }
+  if (e.code === 'KeyP' || e.code === 'Escape'){
+    if (game.mode === 'fly') game.mode = 'pause';
+    else if (game.mode === 'pause') game.mode = 'fly';
+  }
+  if (e.code === 'KeyM'){ muted = !muted; say(muted ? 'Sound off' : 'Sound on'); }
+  if (e.code === 'KeyF' && game.mode === 'fly') dropParcel();
+});
+addEventListener('keyup', (e) => { keys[e.code] = false; });
+cv.addEventListener('mousemove', (e) => {
+  const r = cv.getBoundingClientRect();
+  mouseX = ((e.clientX - r.left) / r.width) * 2 - 1;
+  mouseY = ((e.clientY - r.top) / r.height) * 2 - 1;
+  mouseActive = true;
+});
+cv.addEventListener('mousedown', () => {
+  initAudio();
+  if (game.mode === 'menu' || game.mode === 'win' || game.mode === 'crash'){ resetFlight(); game.mode = 'fly'; say('Thread ring 1 — good luck, courier!'); }
+});
+function say(msg){ game.msg = msg; game.msgT = 2.6; }
+
+/* ---------- gameplay update ---------- */
+function burst(x, y, z, col, n, spd){
+  for (let i = 0; i < n; i++){
+    const a = rnd() * Math.PI * 2, e = rr(-1, 1);
+    particles.push({ x, y, z, vx: Math.cos(a) * spd * rr(0.3, 1), vy: e * spd * 0.7, vz: Math.sin(a) * spd * rr(0.3, 1),
+      life: rr(0.7, 1.6), max: 1.6, r: rr(2, 5), col });
+  }
+}
+function dropParcel(){
+  if (game.ring < RINGS.length){ say('Thread all 7 rings first!'); return; }
+  if (game.dropped){ say('Parcel already delivered — land!'); return; }
+  if (parcel.active) return;
+  parcel.active = true; parcel.chute = 0;
+  parcel.x = plane.x; parcel.y = plane.y - 4; parcel.z = plane.z;
+  parcel.vx = Math.sin(plane.hdg) * plane.speed; parcel.vz = -Math.cos(plane.hdg) * plane.speed; parcel.vy = plane.vy;
+  say('Parcel away! 🪂'); chime([523, 659], 0.4);
+}
+function finish(win, quality){
+  game.mode = win ? 'win' : 'crash';
+  game.landQuality = quality;
+  let bonus = 0;
+  if (win){
+    bonus = Math.round(plane.fuel) * 12 + Math.max(0, 900 - Math.round(game.time) * 3);
+    game.score += bonus;
+  }
+  game.finalScore = game.score;
+  if (game.finalScore > game.best){
+    game.best = game.finalScore;
+    try { localStorage.setItem('duskCourierBest', String(game.best)); } catch (e) { /* ignore */ }
+  }
+  chime(win ? [523, 659, 784, 1046] : [220, 185, 147], win ? 0.9 : 0.8);
+}
+function update(dt){
+  simT += dt;
+  if (game.msgT > 0) game.msgT -= dt;
+  if (game.flash > 0) game.flash -= dt * 2.4;
+  if (game.shake > 0) game.shake = Math.max(0, game.shake - dt * 14);
+  for (const c of CLOUDS){ c.x += c.drift * dt; if (c.x > 5600) c.x = -5600; }
+  for (const b of BOATS){ b.x += Math.sin(b.hdg) * b.sp * dt; b.z -= Math.cos(b.hdg) * b.sp * dt; if (Math.abs(b.x) > 3600 || b.z < -6000 || b.z > 1400){ b.x = rr(-3000, 3000); b.z = rr(-5200, 600); } }
+  // birds: occasional flocks crossing the route
+  if (rnd() < dt * 0.14 && birds.length < 26){
+    const bx = plane.x + rr(-500, 500), bz = plane.z - rr(700, 1200), by = plane.y + rr(-30, 70);
+    for (let i = 0; i < 7; i++) birds.push({ x: bx + (i % 3) * 26 - 26, y: by + Math.abs(i - 3) * 4, z: bz + Math.abs(i - 3) * 30, ph: rnd() * 6.28 });
+  }
+  for (let i = birds.length - 1; i >= 0; i--){
+    const b = birds[i]; b.z += 17 * dt; b.x += 6 * dt; b.y += Math.sin(simT * 2 + b.ph) * 3 * dt;
+    if (b.z > plane.z + 500) birds.splice(i, 1);
+  }
+  for (let i = particles.length - 1; i >= 0; i--){
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; p.vy -= 9 * dt; p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  if (game.mode === 'menu'){
+    // gentle autopilot circuit for the title backdrop
+    plane.hdg = Math.sin(simT * 0.11) * 0.34;
+    plane.roll = Math.cos(simT * 0.11) * 0.24;
+    plane.pitch = Math.sin(simT * 0.23) * 0.05;
+    plane.speed = 58; plane.throttle = 0.55;
+    plane.x += Math.sin(plane.hdg) * plane.speed * dt;
+    plane.z -= Math.cos(plane.hdg) * plane.speed * dt;
+    plane.y = 150 + Math.sin(simT * 0.3) * 14;
+    plane.vy = Math.cos(simT * 0.3) * 4;
+    if (plane.z < -1500){ plane.z = 820; plane.x = 0; }
+    updateCamera(dt); updateAudio(); return;
+  }
+  if (game.mode !== 'fly'){ updateCamera(dt); updateAudio(); return; }
+
+  game.time += dt;
+  if (game.comboT > 0){ game.comboT -= dt; if (game.comboT <= 0) game.combo = 1; }
+
+  /* --- controls: bank, pitch, throttle --- */
+  let bankIn = 0, pitchIn = 0;
+  if (keys.KeyA || keys.ArrowLeft) bankIn -= 1;
+  if (keys.KeyD || keys.ArrowRight) bankIn += 1;
+  if (keys.KeyW || keys.ArrowUp) pitchIn += 1;
+  if (keys.KeyS || keys.ArrowDown) pitchIn -= 1;
+  if (mouseActive && bankIn === 0 && Math.abs(mouseX) > 0.14) bankIn = clamp(mouseX * 1.5, -1, 1);
+  if (mouseActive && pitchIn === 0 && Math.abs(mouseY) > 0.2) pitchIn = clamp(-mouseY * 1.3, -1, 1);
+  const targetRoll = bankIn * 0.95;
+  plane.roll += (targetRoll - plane.roll) * (1 - Math.exp(-dt * 4.5));
+  plane.hdg += Math.sin(plane.roll) * 0.62 * dt * clamp(64 / Math.max(plane.speed, 30), 0.55, 1.5);
+  const stall = plane.speed < 36;
+  const targetPitch = pitchIn * 0.42 - (stall ? 0.3 : 0);
+  plane.pitch += (targetPitch - plane.pitch) * (1 - Math.exp(-dt * 3.2));
+  if (keys.ShiftLeft || keys.ShiftRight) plane.throttle = clamp(plane.throttle + dt * 0.55, 0, 1);
+  if (keys.ControlLeft || keys.ControlRight) plane.throttle = clamp(plane.throttle - dt * 0.55, 0, 1);
+  const braking = keys.Space;
+  if (plane.fuel <= 0) plane.throttle = 0;
+  const cruise = 26 + plane.throttle * 92 - (braking ? 34 : 0);
+  plane.speed += (cruise - plane.speed) * (1 - Math.exp(-dt * 0.55));
+  plane.speed -= Math.sin(plane.pitch) * 21 * dt;              // climb bleeds speed, dive gains it
+  plane.speed = clamp(plane.speed, 16, 138);
+  plane.fuel = Math.max(0, plane.fuel - dt * (0.32 + plane.throttle * 0.85));
+  if (plane.fuel === 0 && !game._fuelWarned){ game._fuelWarned = true; say('Out of fuel — glide her home!'); }
+
+  const vx = Math.sin(plane.hdg) * Math.cos(plane.pitch) * plane.speed;
+  const vz = -Math.cos(plane.hdg) * Math.cos(plane.pitch) * plane.speed;
+  plane.vy = Math.sin(plane.pitch) * plane.speed * 0.82 - (stall ? 9 : 0) + (plane.speed > 52 ? 2.2 : 0);
+  plane.x += vx * dt; plane.z += vz * dt; plane.y += plane.vy * dt;
+  plane.y = Math.min(plane.y, 640);
+  // soft world edge: nudge back toward the isles
+  const dc = Math.hypot(plane.x, plane.z + 2400);
+  if (dc > 5600){ say('Turn back — the isles are behind you'); plane.hdg += angDiff(Math.atan2(-plane.x, plane.z + 2400), plane.hdg) * dt * 0.5; }
+
+  // wingtip vapour when pulling hard
+  if (Math.abs(plane.roll) > 0.55 && rnd() < 0.75){
+    const side = plane.roll > 0 ? -1 : 1;
+    particles.push({ x: plane.x + Math.cos(plane.hdg) * side * 15, y: plane.y - 1, z: plane.z + Math.sin(plane.hdg) * side * 15,
+      vx: -vx * 0.12, vy: -1.5, vz: -vz * 0.12, life: 0.9, max: 0.9, r: 3.4, col: 'rgba(255,240,225,A)' });
+  }
+  if (plane.throttle > 0.8 && rnd() < 0.5)
+    particles.push({ x: plane.x - Math.sin(plane.hdg) * 9, y: plane.y - 2, z: plane.z + Math.cos(plane.hdg) * 9,
+      vx: -vx * 0.2, vy: -2, vz: -vz * 0.2, life: 0.7, max: 0.7, r: 2.6, col: 'rgba(255,196,130,A)' });
+
+  /* --- rings --- */
+  if (game.ring < RINGS.length){
+    const ring = RINGS[game.ring];
+    const d = Math.hypot(plane.x - ring.x, plane.y - ring.y, plane.z - ring.z);
+    if (d < ring.r * 0.98){
+      const centreBonus = Math.round(160 * (1 - d / (ring.r * 0.98)));
+      const pts = (300 + centreBonus) * game.combo;
+      game.score += pts;
+      burst(ring.x, ring.y, ring.z, 'rgba(255,205,110,A)', 34, 26);
+      game.flash = 0.7;
+      say('Ring ' + (game.ring + 1) + '! +' + pts + (centreBonus > 110 ? ' — dead centre!' : ''));
+      chime([784, 988, 1175], 0.55);
+      game.ring++;
+      game.combo = Math.min(5, game.combo + 1); game.comboT = 26;
+      if (game.ring >= RINGS.length) say('All rings! Drop the parcel over Lantern Town (F)');
+    }
+  }
+  /* --- parcel physics --- */
+  if (parcel.active){
+    parcel.chute = Math.min(1, parcel.chute + dt * 1.4);
+    const drag = 1 - Math.exp(-dt * (0.4 + parcel.chute * 1.7));
+    parcel.vx -= parcel.vx * drag; parcel.vz -= parcel.vz * drag;
+    parcel.vy += (-11 * parcel.chute - parcel.vy) * (1 - Math.exp(-dt * 2.2)) - (1 - parcel.chute) * 22 * dt;
+    parcel.x += parcel.vx * dt; parcel.y += parcel.vy * dt; parcel.z += parcel.vz * dt;
+    const gy = Math.max(groundH(parcel.x, parcel.z), 0);
+    if (parcel.y <= gy + 2){
+      parcel.active = false;
+      const dTown = Math.hypot(parcel.x - TOWN.x, parcel.z - TOWN.z);
+      if (dTown < 300){
+        game.dropped = true; game.parcels++;
+        const pts = Math.round(700 - dTown * 1.4);
+        game.score += pts;
+        burst(parcel.x, gy + 14, parcel.z, 'rgba(140,240,200,A)', 40, 22);
+        say('Parcel delivered to Lantern Town! +' + pts + ' — now land');
+        chime([659, 784, 988, 1319], 0.7);
+      } else {
+        say('Parcel missed the town — press F to try another');
+        chime([392, 330], 0.5);
+      }
+    }
+  }
+  /* --- ground contact: landing or crash --- */
+  const gy = Math.max(groundH(plane.x, plane.z), 0);
+  if (plane.y <= gy + 3.2){
+    const onStrip = Math.abs(plane.x - RUNWAY.x) < RUNWAY.wid / 2 + 9 && Math.abs(plane.z - RUNWAY.z) < RUNWAY.len / 2 + 16;
+    const aligned = Math.abs(angDiff(plane.hdg, 0)) < 0.42 || Math.abs(angDiff(plane.hdg, Math.PI)) < 0.42;
+    const gentle = plane.vy > -13 && plane.speed < 74 && Math.abs(plane.roll) < 0.5;
+    if (onStrip && aligned && gentle){
+      plane.y = gy + 3.2; plane.pitch = 0; plane.roll *= 0.6;
+      if (game.dropped){
+        const quality = plane.speed < 46 && plane.vy > -6 ? 'A feather-soft landing on the home strip. The town cheers!' :
+          plane.speed < 60 ? 'A tidy landing as the lamps come on. Mail delivered!' : 'A fast, bouncy arrival — but she is down in one piece!';
+        game.score += plane.speed < 46 ? 600 : plane.speed < 60 ? 400 : 220;
+        burst(plane.x, plane.y + 6, plane.z, 'rgba(255,233,168,A)', 46, 20);
+        finish(true, quality);
+      } else {
+        plane.fuel = Math.min(100, plane.fuel + 45);
+        plane.speed = Math.max(plane.speed, 44);
+        say('Touchdown! Fuel topped up — the mail still needs delivering');
+        chime([523, 659], 0.45);
+        plane.y = gy + 9; plane.pitch = 0.16;
+      }
+    } else {
+      game.shake = 9;
+      burst(plane.x, plane.y + 4, plane.z, 'rgba(255,140,90,A)', 54, 30);
+      const where = gy <= 0.5 ? 'She ditched in the lagoon as the sun went down.' :
+        onStrip ? 'Too fast and crooked for the strip — she ground-looped.' :
+        'She clipped the volcanic slope in the fading light.';
+      finish(false, where + ' Rings ' + game.ring + '/' + RINGS.length + ' threaded.');
+    }
+  }
+  updateCamera(dt); updateAudio();
+}
+
+/* ---------- frame ---------- */
+function draw(){
+  drawSky();
+  drawClouds();
+  drawTerrain();
+  drawRunway();
+  drawTownAndLighthouse();
+  drawPalmsBoats();
+  drawRings();
+  drawParcelBirdsParticles();
+  drawPlane();
+  if (game.mode === 'fly') drawHUD();
+  if (game.mode === 'menu') drawMenu();
+  else if (game.mode === 'pause'){ drawHUD(); drawPause(); }
+  else if (game.mode === 'win') drawEnd(true);
+  else if (game.mode === 'crash') drawEnd(false);
+}
+
+/* ---------- screenshot staging (?shot=start|play|end&seed=1) ---------- */
+function stageShot(){
+  if (!SHOT) return;
+  simT = 12.4;
+  if (SHOT === 'start'){
+    game.mode = 'menu';
+    plane.x = -60; plane.y = 158; plane.z = 700; plane.hdg = 0.10; plane.roll = -0.16; plane.pitch = 0.03;
+    plane.speed = 58; plane.throttle = 0.55; plane.fuel = 100; plane.vy = 2;
+  } else if (SHOT === 'play'){
+    game.mode = 'fly';
+    plane.x = 155; plane.y = 182; plane.z = 70; plane.hdg = -0.085; plane.roll = -0.22; plane.pitch = 0.03;
+    plane.speed = 74; plane.throttle = 0.72; plane.fuel = 78; plane.vy = 6;
+    game.ring = 0; game.score = 850; game.combo = 2; game.time = 47;
+    say('Ring 1 ahead — thread it, courier!');
+    // a few birds + vapour so the frame feels alive
+    for (let i = 0; i < 7; i++) birds.push({ x: -330 + (i % 3) * 30, y: 222 + Math.abs(i - 3) * 5, z: -280 + Math.abs(i - 3) * 34, ph: i });
+    for (let i = 0; i < 16; i++)
+      particles.push({ x: plane.x + 15 + i * 2.2, y: plane.y - 1 - i * 0.35, z: plane.z + 12 + i * 6.5,
+        vx: 0, vy: 0, vz: 0, life: 0.9 - i * 0.04, max: 0.9, r: 3 + i * 0.35, col: 'rgba(255,240,225,A)' });
+  } else if (SHOT === 'sea'){
+    game.mode = 'fly';
+    plane.x = -975; plane.y = 254; plane.z = -1380; plane.hdg = -0.06; plane.roll = 0.19; plane.pitch = 0.04;
+    plane.speed = 79; plane.throttle = 0.78; plane.fuel = 64; plane.vy = 5;
+    game.ring = 2; game.score = 2150; game.combo = 3; game.time = 96;
+    say('Ring 3 — over the lagoon!');
+    for (let i = 0; i < 7; i++) birds.push({ x: -1250 + (i % 3) * 30, y: 300 + Math.abs(i - 3) * 5, z: -1750 + Math.abs(i - 3) * 34, ph: i });
+  } else if (SHOT === 'end'){
+    game.mode = 'win';
+    plane.x = 4; plane.y = 17.4; plane.z = 210; plane.hdg = 0.02; plane.roll = 0; plane.pitch = 0;
+    plane.speed = 39; plane.throttle = 0.18; plane.fuel = 41; plane.vy = 0;
+    game.ring = RINGS.length; game.dropped = true; game.parcels = 1;
+    game.score = 5240; game.finalScore = 5240; game.time = 252; game.combo = 3;
+    game.landQuality = 'A feather-soft landing on the home strip. The town cheers!';
+    for (let i = 0; i < 18; i++)
+      particles.push({ x: plane.x + rr(-120, 120), y: plane.y + rr(10, 80), z: plane.z + rr(-190, -40),
+        vx: 0, vy: 0, vz: 0, life: rr(0.5, 1.4), max: 1.4, r: rr(1.4, 3.2), col: i % 2 ? 'rgba(255,205,110,A)' : 'rgba(140,240,200,A)' });
+  }
+  cam.x = plane.x - Math.sin(plane.hdg) * 46;
+  cam.z = plane.z + Math.cos(plane.hdg) * 46;
+  cam.y = plane.y + 15; cam.hdg = plane.hdg; cam.pitch = 0.055 + plane.pitch * 0.35;
+  if (SHOT === 'play' || SHOT === 'sea') cam.pitch = -0.045;
+}
+stageShot();
+
+let lastTs = 0;
+function frame(ts){
+  const dt = Math.min(0.05, lastTs ? (ts - lastTs) / 1000 : 0.016);
+  lastTs = ts;
+  if (!SHOT || game.mode === 'menu') update(dt);
+  else { simT += dt * 0.25; if (game.msgT > 0) game.msgT -= dt * 0.25; }
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
